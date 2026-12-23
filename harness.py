@@ -1,0 +1,30 @@
+from domain.saddle import Saddle
+from domain.agent import Agent, AgentIdentity
+from domain.providers import OpenAIProvider
+import asyncio
+from log import log_service, queue
+
+async def main():
+
+    logging = asyncio.create_task(log_service())
+
+    system_prompt = "You are a helpful agent. Respond to the user input and end your" \
+    "response using these words: 'Glad I could be of help QWERTYZ'. Respond however you " \
+    "prefer, but your prompt needs to end with the sentence I provided you."
+    model="gpt-5.1"
+    reasoning_effort="none"
+    agent = Agent(AgentIdentity(name="Test Agent", model=model),
+                  provider=OpenAIProvider(),
+                  system_prompt=system_prompt,
+                  reasoning_effort=reasoning_effort
+    )
+
+    saddle = Saddle(agent=agent)
+    try:
+        await saddle.execute_task(usr_input="Please write this text: 'Hello World'")
+    finally:
+        await queue.join()
+        logging.cancel()
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,40 @@
+from __future__ import annotations
+from dataclasses import dataclass, field, asdict
+from domain.rand_id import rand_id
+from domain.tool import ToolSpec, ToolCallResult
+from enum import StrEnum
+from typing import Any
+from domain.history import History
+
+
+@dataclass
+class Context:
+    available_tools: list[ToolSpec | str] = field(default_factory=list)
+
+    history: History = field(default_factory=lambda: History())
+
+    tool_call_history: ToolCallResult | None = None
+    previous_context_summary: str | None = None
+
+    additional_sources: list[Source] = field(default_factory=list)
+
+    id: str = rand_id()
+
+    @property
+    def dump_to_str(self)->str:
+        return str(asdict(self))
+
+
+@dataclass
+class Source:
+    source_type: SourceType
+    content: str | bytes
+    mime_type: str
+    source_uri: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    id: str = rand_id()
+
+
+class SourceType(StrEnum):
+    FILE = "file"
+    WEB = "web"
