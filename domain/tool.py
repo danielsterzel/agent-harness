@@ -8,33 +8,32 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from domain.agent import AgentIdentity
 
-type ToolOutput = str | BaseModel
+type ToolOutput = str | BaseModel | None
 
 
 @dataclass
 class AgentTool:
     spec: ToolSpec
     max_retries: int = 3
-
     id: str = rand_id()
 
 
 @dataclass
 class ToolCall:
-    tool_spec: ToolSpec
-    args = dict[str, Any]
+    """Raport of a tool call"""
 
-    id: int = rand_id()
+    call_id: str
+    name: str
+    args: dict[str, Any]
 
 
 @dataclass(kw_only=True)
 class ToolCallResult:
-    tool_call_id: str
+    tool_call: ToolCall
     output: ToolOutput
     success: bool
     error_msg: str | None = None
-
-    token_usage: int
+    images: list[dict[str, str]] | None = None
     retry_count: int = 3
 
     latency: float
@@ -52,7 +51,7 @@ class ToolUsageReport:
 class ToolSpec:
     name: str
     desc: str
-    parameters: dict[str, ToolParam]
+    parameters: dict[str, Any]
 
     @property
     def summary(self) -> str:
@@ -63,11 +62,3 @@ class ToolSpec:
 class ToolHistoryEntry(TypedDict):
     tool: ToolSpec | str
     result: ToolCallResult
-
-
-@dataclass
-class ToolParam:
-    name: str
-    param_type: str
-    desc: str
-    required: bool

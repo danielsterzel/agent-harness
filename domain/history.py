@@ -8,5 +8,5 @@ class History:
     model_responses: list[ModelResponse] = field(default_factory=list)
 
     @property
-    def dump_to_str(self) ->str:
-        return f'{asdict(self.user_messages)}\n{asdict(self.model_responses)}' 
+    def dump_to_str(self) -> str:
+        return f"{asdict(self.user_messages)}\n{asdict(self.model_responses)}"

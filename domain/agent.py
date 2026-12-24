@@ -9,12 +9,11 @@ type AgentOutput = str | BaseModel
 
 @dataclass
 class Agent:
-
     identity: AgentIdentity
     provider: Provider
     system_prompt: str
 
-    max_iterations: int = 3
+    max_iterations: int = 20
 
     sub_agents: list[AgentIdentity] = field(default_factory=list)
 

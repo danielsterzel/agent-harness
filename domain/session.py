@@ -7,6 +7,7 @@ from domain.tool import ToolUsageReport
 from domain.agent import AgentIdentity
 from enum import StrEnum
 from domain.rand_id import rand_id
+from domain.tokens import TokenUsage
 
 
 @dataclass(kw_only=True)
@@ -14,7 +15,9 @@ class Session:
     id: str = rand_id()
     agent: AgentIdentity
 
-    token_usage: int = 0
+    token_usage: TokenUsage = field(
+        default_factory=TokenUsage
+    )  # sum of all used tokens
     tool_usages: list[ToolUsageReport] = field(default_factory=list)
 
     context: Context = field(default_factory=lambda: Context())

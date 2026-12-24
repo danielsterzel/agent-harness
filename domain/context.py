@@ -9,11 +9,9 @@ from domain.history import History
 
 @dataclass
 class Context:
-    available_tools: list[ToolSpec | str] = field(default_factory=list)
-
     history: History = field(default_factory=lambda: History())
 
-    tool_call_history: ToolCallResult | None = None
+    tool_call_history: list[ToolCallResult] = field(default_factory=list)
     previous_context_summary: str | None = None
 
     additional_sources: list[Source] = field(default_factory=list)
@@ -21,7 +19,7 @@ class Context:
     id: str = rand_id()
 
     @property
-    def dump_to_str(self)->str:
+    def dump_to_str(self) -> str:
         return str(asdict(self))
 
 
