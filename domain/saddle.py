@@ -1,8 +1,8 @@
 from __future__ import annotations
-from domain.agent import Agent, AgentIdentity
+from domain.agent import Agent, AgentIdentity, AgentConfig, ReasoningEffort
 from domain.context import Context
 from domain.session import Session
-from domain.tool import AgentTool
+from domain.tool import AgentTool, ToolSpec
 from dataclasses import dataclass, field, asdict
 from domain.tool import ToolCall, ToolUsageReport, ToolCallResult
 from domain.providers import ProviderResponse
@@ -15,6 +15,8 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from mcp import MCPError
 from pathlib import Path
+from domain.plan import AgentPlan, PlanStep
+from domain.message import UserMessage
 
 
 _MODEL_CONTEXT_LIMITS: dict[str, int] = {
@@ -36,6 +38,77 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
 
 _CONTEXT_WINDOW_CAPACITY_LIMIT_PERCENT = 0.8
 
+_RUN_SUBAGENT_TOOL = AgentTool(
+    spec=ToolSpec(
+        name="run_subagent",
+        desc=(
+            "Run a subagent on a separate, self-contained subtask and get its final answer. "
+            "It has the same file tools, but does not see this conversation, so the task must "
+            "include everything it needs: the goal, file paths and what to return."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Full description of the subtask",
+                }
+            },
+            "required": ["task"],
+            "additionalProperties": False,
+        },
+    )
+)
+
+_CREATE_PLAN_TOOL = AgentTool(
+    spec=ToolSpec(
+        name="create_plan",
+        desc=(
+            "Create a step by step plan for a task that needs several steps. "
+            "The planner does not see this conversation. The plan is then shown to you "
+            "in <plan> tags. Calling it again replaces the current plan."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "user_input": {
+                    "type": "string",
+                    "description": "Full description of the task to plan, with file paths",
+                }
+            },
+            "required": ["user_input"],
+            "additionalProperties": False,
+        },
+    )
+)
+
+_UPDATE_PLAN_TOOL = AgentTool(
+    spec=ToolSpec(
+        name="update_plan",
+        desc=(
+            "Change the status of one step of the current plan. Set a step to in_progress "
+            "before you start it and to completed as soon as it is done."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "step": {
+                    "type": "integer",
+                    "description": "Step number from the plan, starting at 1",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "in_progress", "completed"],
+                },
+            },
+            "required": ["step", "status"],
+            "additionalProperties": False,
+        },
+    )
+)
+
+_LOCAL_TOOLS = [_RUN_SUBAGENT_TOOL, _CREATE_PLAN_TOOL, _UPDATE_PLAN_TOOL]
+
 
 @dataclass
 class Saddle:
@@ -54,6 +127,8 @@ class Saddle:
                 session_status="active",
                 context=Context(model_window_size=capacity),
             )
+        if self.agent.identity.parent_agent_id is None:
+            self.tools = [*self.tools, *_LOCAL_TOOLS]
         self.tools_by_name = {t.spec.name: t for t in self.tools} if self.tools else {}
         if self.summarizer is None:
             context_summary_prompt = (
@@ -67,17 +142,104 @@ class Saddle:
                 system_prompt=context_summary_prompt,
             )
 
-    async def run_subagent(self):
-        raise NotImplementedError()
+    async def run_subagent(self, task: str) -> str:
+        subagent = Agent(
+            AgentIdentity(
+                name="subagent",
+                model=self.agent.identity.model,
+                parent_agent_id=self.agent.identity.id,
+            ),
+            provider=self.agent.provider,
+            system_prompt=self.agent.system_prompt,
+            max_iterations=self.agent.max_iterations,
+            config=self.agent.config,
+        )
+        saddle = Saddle(
+            agent=subagent,
+            tools=[t for t in self.tools if t not in _LOCAL_TOOLS],
+            mcp_client=self.mcp_client,
+        )
+        try:
+            return await saddle.execute_task(task)
+        finally:
+            self.session.token_usage += saddle.session.token_usage
 
-    async def create_plan(self):
-        raise NotImplementedError()
+    async def _call_local_tool(self, call: ToolCall) -> ToolCallResult:
+        start = perf_counter()
+        output, error = "", None
+        try:
+            if call.name == "create_plan":
+                if await self.create_plan(**call.args):
+                    output = "Plan created"
+                else:
+                    error = "Planner returned no plan"
+            elif call.name == "update_plan":
+                output = await self.update_plan(**call.args)
+            else:
+                output = await self.run_subagent(**call.args)
+                if not output:
+                    error = "Subagent finished without an answer"
+        except Exception as e:
+            error = f"{call.name} error: {e}"
+        return ToolCallResult(
+            tool_call=call,
+            output=output,
+            success=error is None,
+            error_msg=error,
+            retry_count=0,
+            latency=perf_counter() - start,
+            used_at=datetime.now(UTC),
+        )
 
-    async def update_plan(self):
-        raise NotImplementedError()
+    async def create_plan(self, user_input: str):
+
+        plan_prompt = (
+            Path(__file__).resolve().parent / "prompt_templates" / "plan.txt"
+        ).read_text(encoding="utf-8")
+
+        planning_agent = Agent(
+            AgentIdentity(
+                name="planner",
+                model=self.agent.identity.model,
+                parent_agent_id=self.agent.identity.id,
+            ),
+            provider=self.agent.provider,
+            system_prompt=plan_prompt,
+            config=AgentConfig(
+                reasoning_effort=ReasoningEffort.HIGH, max_output_tokens=16_000
+            ),
+            output_schema=AgentPlan,
+        )
+
+        context = Context()
+        context.history.user_messages.append(
+            UserMessage(
+                session_id=self.session.id,
+                role="user",
+                content=user_input,
+                sent_at=datetime.now(UTC),
+            )
+        )
+
+        response = await planning_agent.provider.invoke(planning_agent, context)
+        if response.token_usage:
+            self.session.token_usage += response.token_usage
+
+        self.session.context.plan = response.parsed_output
+        return response.parsed_output
+
+    async def update_plan(self, step: int, status: str) -> str:
+        plan = self.session.context.plan
+        if plan is None or not 1 <= step <= len(plan.steps):
+            raise ValueError(f"There is no step {step} in the current plan")
+        content = plan.steps[step - 1].content
+        plan.steps[step - 1] = PlanStep(content=content, status=status)
+        return f"Step {step} is now {status}"
 
     async def call_tool(self, call: ToolCall) -> ToolCallResult:
         tool = self.tools_by_name.get(call.name, None)
+        if tool in _LOCAL_TOOLS:
+            return await self._call_local_tool(call)
         if tool is not None:
             start = perf_counter()
             output, success, error = "", False, None
@@ -157,7 +319,7 @@ class Saddle:
         usage = self.session.token_usage
         return bool(limit) and usage.input_tokens + usage.output_tokens >= limit
 
-    async def execute_task(self, usr_input: str):
+    async def execute_task(self, usr_input: str) -> str:
 
         session_id = self.session.id
 
@@ -248,6 +410,7 @@ class Saddle:
         await write_log(
             session_id=session_id, content=f"Context after update: {context_str}"
         )
+        return response.text_output
 
 
 @dataclass

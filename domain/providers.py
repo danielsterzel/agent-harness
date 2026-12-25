@@ -74,7 +74,6 @@ class OpenAIProvider:
                 items.append({"role": "user", "content": message.content})
                 continue
             calls = message.response.function_calls
-            # results are gone after compression, a call without its result is invalid
             if any(call.call_id not in results for call in calls):
                 continue
             if not message.content and not calls:
@@ -113,6 +112,8 @@ class OpenAIProvider:
         if context.previous_context_summary:
             summary = f"This session continues an earlier one. Summary of the work so far:\n<previous_summary>\n{context.previous_context_summary}\n</previous_summary>"
             items.insert(0, {"role": "user", "content": summary})
+        if context.plan:
+            items.append({"role": "user", "content": context.plan.to_text()})
         return items
 
     async def invoke(
@@ -253,7 +254,6 @@ class GeminiProvider:
                 )
                 continue
             calls = message.response.function_calls
-            # results are gone after compression, a call without its result is invalid
             if any(call.call_id not in results for call in calls):
                 continue
             parts: list[types.Part] = []
@@ -292,6 +292,12 @@ class GeminiProvider:
             summary = f"This session continues an earlier one. Summary of the work so far:\n<previous_summary>\n{context.previous_context_summary}\n</previous_summary>"
             contents.insert(
                 0, types.Content(role="user", parts=[types.Part(text=summary)])
+            )
+        if context.plan:
+            contents.append(
+                types.Content(
+                    role="user", parts=[types.Part(text=context.plan.to_text())]
+                )
             )
         return contents
 
@@ -422,7 +428,6 @@ class ClaudeProvider:
                 formatted.append({"role": "user", "content": message.content})
                 continue
             calls = message.response.function_calls
-            # results are gone after compression, a call without its result is invalid
             if any(call.call_id not in results for call in calls):
                 continue
             if not message.content and not calls:
@@ -444,7 +449,6 @@ class ClaudeProvider:
                     }
                 )
             formatted.append({"role": "assistant", "content": blocks})
-            # Claude needs the results of all calls in a single user message
             if calls:
                 formatted.append(
                     {
@@ -464,6 +468,8 @@ class ClaudeProvider:
         if context.previous_context_summary:
             summary = f"This session continues an earlier one. Summary of the work so far:\n<previous_summary>\n{context.previous_context_summary}\n</previous_summary>"
             messages.insert(0, {"role": "user", "content": summary})
+        if context.plan:
+            messages.append({"role": "user", "content": context.plan.to_text()})
         return messages
 
     async def invoke(

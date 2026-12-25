@@ -5,6 +5,7 @@ from domain.tool import ToolSpec, ToolCallResult
 from enum import StrEnum
 from typing import Any
 from domain.history import History
+from domain.plan import AgentPlan
 
 
 @dataclass
@@ -13,6 +14,7 @@ class Context:
 
     tool_call_history: list[ToolCallResult] = field(default_factory=list)
     previous_context_summary: str | None = None
+    plan: AgentPlan | None = None
 
     model_window_size: int = 200_000
     current_context_size: int = 0
