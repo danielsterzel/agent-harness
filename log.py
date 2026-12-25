@@ -6,11 +6,12 @@ from domain.tool import ToolUsageReport
 from domain.session import Session
 from domain.event import Event
 import traceback
+import json
 
 LOG_DIR_PATH = Path(__file__).resolve().parent / "logs"
 
 EVENTS_JSONL_PATH = LOG_DIR_PATH / "events.jsonl"
-USAGE = LOG_DIR_PATH / "usage.json"
+USAGE = LOG_DIR_PATH / "usage.jsonl"
 TRAJECTORY_PATH = LOG_DIR_PATH / "trajectory.json"
 INITIAL_TESTS = LOG_DIR_PATH / "initial_tests.log"
 
@@ -23,6 +24,8 @@ class LogEntry:
 
     @property
     def dump_to_str(self) -> str:
+        if self.log_file == USAGE:
+            return self.content
         return f"{self.log_type.upper()}: {self.content}"
 
 
@@ -45,31 +48,18 @@ def _dump_event(event: Event):
     return dumped
 
 
-# used outside of this file
-def prep_usage_format(usage: ToolUsageReport) -> LogEntry:
+def _prep_usage_format(usage: ToolUsageReport) -> LogEntry:
 
-    is_err = not usage.call_result.success
-    log_ = ""
-    if is_err:
-        log_ += f"{usage.call_result.error_msg}"
+    data = {"type": "tool", **asdict(usage)}
 
-    log_ += f"Agent {usage.agent.name}/{usage.agent.model} called: {usage.tool.name}"
+    result = data["call_result"]
+    del result["output"], result["images"]
 
-    if usage.agent.parent_agent_id:
-        # change later to hook to get name&model from id
-        # idk though
-        log_ += f" on behalf of {usage.agent.parent_agent_id}."
-
-    log_ += (
-        f"Latency:{usage.call_result.latency}. Retries: {usage.call_result.retry_count}"
-    )
-
-    # if not is_err and ...
-    # check agent usage so we need that hook for warning when
-    # running close to context max capacity.
-
-    log_type = "err" if is_err else "info"
-    return LogEntry(log_type, log_file=USAGE, content=log_)
+    call = result["tool_call"]
+    call["args"] = {key: str(val)[:200] for key, val in call["args"].items()}
+    log_type = "info" if usage.call_result.success else "err"
+    content = json.dumps(data, default=str, ensure_ascii=False)
+    return LogEntry(log_type, log_file=USAGE, content=content)
 
 
 async def write_log(session_id: str, content: ToolUsageReport | Event | str):
@@ -77,7 +67,7 @@ async def write_log(session_id: str, content: ToolUsageReport | Event | str):
     # prefix = f'SESSION ID: {session_id}. '
 
     if type(content) == ToolUsageReport:
-        format_ = prep_usage_format(content)
+        format_ = _prep_usage_format(content)
 
     elif type(content) == Event:
         format_ = LogEntry(

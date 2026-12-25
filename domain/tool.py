@@ -43,7 +43,6 @@ class ToolCallResult:
 @dataclass
 class ToolUsageReport:
     agent: AgentIdentity
-    tool: ToolSpec
     call_result: ToolCallResult
 
 

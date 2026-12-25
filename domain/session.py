@@ -15,9 +15,7 @@ class Session:
     id: str = rand_id()
     agent: AgentIdentity
 
-    token_usage: TokenUsage = field(
-        default_factory=TokenUsage
-    )  # sum of all used tokens
+    token_usage: TokenUsage = field(default_factory=TokenUsage)
     tool_usages: list[ToolUsageReport] = field(default_factory=list)
 
     context: Context = field(default_factory=lambda: Context())
@@ -32,3 +30,4 @@ class SessionStatus(StrEnum):
     ACTIVE = "active"
     COMPLETED = "completed"
     PENDING = "pending"
+    TOKEN_LIMIT_REACHED = "token_limit_reached"

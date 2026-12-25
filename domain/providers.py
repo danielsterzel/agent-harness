@@ -7,10 +7,13 @@ from openai.types.responses import Response, ParsedResponse
 from pydantic import BaseModel
 from anthropic import AsyncAnthropic
 from google import genai
+from google.genai import types
+from secrets import token_hex
 from domain.settings import settings
 from domain.tool import AgentTool
 from domain.context_management import format_context
 from domain.tokens import TokenUsage
+from domain.efforts import MODEL_EFFORTS
 import json
 
 if TYPE_CHECKING:
@@ -49,9 +52,9 @@ class OpenAIProvider:
         params = {
             "model": agent.identity.model,
             "instructions": agent.system_prompt,
-            "temperature": agent.temperature,
-            "max_output_tokens": agent.max_output_tokens,
-            "reasoning": {"effort": agent.reasoning_effort},
+            "temperature": agent.config.temperature,
+            "max_output_tokens": agent.config.max_output_tokens,
+            "reasoning": {"effort": agent.config.reasoning_effort},
             "input": additional_input + format_context(context),
             "tools": tools,
         }
@@ -73,6 +76,7 @@ class OpenAIProvider:
             else None
         )
 
+        # TODO: response status mapping
         status = ResponseStatus(response.status)
         if error == "content_filter":
             status = ResponseStatus.REFUSED
@@ -120,16 +124,175 @@ class OpenAIProvider:
 
 @dataclass
 class GeminiProvider:
-    async def invoke(self, agent: Agent, context: Context, **kwargs): ...
+    client: genai.Client = field(
+        default_factory=lambda: genai.Client(api_key=settings.gemini_api_key)
+    )
 
-    # thinking_config=types.ThinkingConfig(thinking_level="high")
+    async def invoke(
+        self, agent: Agent, context: Context, **kwargs
+    ) -> ProviderResponse:
+
+        additional_input = kwargs.get("input", "")
+
+        tools: list[AgentTool] = kwargs.get("tools", [])
+        if tools:
+            tools = [
+                {
+                    "name": t.spec.name,
+                    "description": t.spec.desc,
+                    "parameters_json_schema": t.spec.parameters,
+                }
+                for t in tools
+            ]
+
+        config = {
+            "system_instruction": agent.system_prompt,
+            "temperature": agent.config.temperature,
+            "max_output_tokens": agent.config.max_output_tokens,
+        }
+        if tools:
+            config["tools"] = [{"function_declarations": tools}]
+        effort = agent.config.reasoning_effort
+        if effort == "max":
+            supported = MODEL_EFFORTS.get(agent.identity.model, ())
+            effort = "xhigh" if "xhigh" in supported else "high"
+        if effort:
+            config["thinking_config"] = {
+                "thinking_level": effort,
+                "include_thoughts": True,
+            }
+        if agent.output_schema is not None:
+            config["response_mime_type"] = "application/json"
+            config["response_schema"] = agent.output_schema
+
+        response = await self.client.aio.models.generate_content(
+            model=agent.identity.model,
+            contents=additional_input + format_context(context),
+            config=types.GenerateContentConfig(**config),
+        )
+
+        # TODO: response status mapping
+        status = ResponseStatus.COMPLETED
+
+        function_calls: list[ToolCall] = []
+        text_output = ""
+        reasoning_content = ""
+        for part in response.parts or []:
+            if part.function_call and status == ResponseStatus.COMPLETED:
+                function_calls.append(
+                    ToolCall(
+                        call_id=part.function_call.id or token_hex(8),
+                        name=part.function_call.name,
+                        args=part.function_call.args or {},
+                    )
+                )
+            if part.text and part.thought:
+                reasoning_content += part.text
+            elif part.text:
+                text_output += part.text
+
+        token_usage = None
+        if response.usage_metadata:
+            usage = response.usage_metadata
+            token_usage = TokenUsage(
+                input_tokens=usage.prompt_token_count or 0,
+                cache_read_tokens=usage.cached_content_token_count or 0,
+                output_tokens=(usage.candidates_token_count or 0)
+                + (usage.thoughts_token_count or 0),
+                reasoning_tokens=usage.thoughts_token_count or 0,
+            )
+
+        return ProviderResponse(
+            agent_identity=agent.identity,
+            text_output=text_output,
+            token_usage=token_usage,
+            status=status,
+            parsed_output=response.parsed if agent.output_schema else None,
+            function_calls=function_calls,
+            reasoning_content=reasoning_content,
+        )
 
 
 @dataclass
 class ClaudeProvider:
-    async def invoke(self, agent: Agent, context: Context, **kwargs): ...
+    client: AsyncAnthropic = field(
+        default_factory=lambda: AsyncAnthropic(api_key=settings.claude_api_key)
+    )
 
-    # output_config = {effort: high}
+    async def invoke(
+        self, agent: Agent, context: Context, **kwargs
+    ) -> ProviderResponse:
+
+        additional_input = kwargs.get("input", "")
+
+        tools: list[AgentTool] = kwargs.get("tools", [])
+        if tools:
+            tools = [
+                {
+                    "name": t.spec.name,
+                    "description": t.spec.desc,
+                    "input_schema": t.spec.parameters,
+                }
+                for t in tools
+            ]
+
+        params = {
+            "model": agent.identity.model,
+            "system": agent.system_prompt,
+            "max_tokens": agent.config.max_output_tokens or 16_000,
+            "messages": [
+                {"role": "user", "content": additional_input + format_context(context)}
+            ],
+            "tools": tools,
+        }
+        if agent.config.reasoning_effort:
+            params["thinking"] = {"type": "adaptive", "display": "summarized"}
+            params["output_config"] = {"effort": agent.config.reasoning_effort}
+
+        if agent.output_schema is not None:
+            response = await self.client.messages.parse(
+                **params, output_format=agent.output_schema
+            )
+        else:
+            response = await self.client.messages.create(**params)
+
+        # TODO: response status mapping
+        status = ResponseStatus.COMPLETED
+
+        function_calls: list[ToolCall] = []
+        text_output = ""
+        reasoning_content = ""
+        for block in response.content:
+            if block.type == "tool_use" and status == ResponseStatus.COMPLETED:
+                function_calls.append(
+                    ToolCall(call_id=block.id, name=block.name, args=block.input)
+                )
+            if block.type == "thinking":
+                reasoning_content += block.thinking
+            if block.type == "text":
+                text_output += block.text
+
+        usage = response.usage
+        cache_read = usage.cache_read_input_tokens or 0
+        cache_write = usage.cache_creation_input_tokens or 0
+        details = usage.output_tokens_details
+        token_usage = TokenUsage(
+            input_tokens=usage.input_tokens + cache_read + cache_write,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            output_tokens=usage.output_tokens,
+            reasoning_tokens=details.thinking_tokens if details else 0,
+        )
+
+        return ProviderResponse(
+            agent_identity=agent.identity,
+            text_output=text_output,
+            token_usage=token_usage,
+            status=status,
+            parsed_output=response.parsed_output if agent.output_schema else None,
+            function_calls=function_calls,
+            reasoning_content=reasoning_content,
+        )
 
 
 from enum import StrEnum

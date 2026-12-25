@@ -14,6 +14,9 @@ class Context:
     tool_call_history: list[ToolCallResult] = field(default_factory=list)
     previous_context_summary: str | None = None
 
+    model_window_size: int = 200_000
+    current_context_size: int = 0
+
     additional_sources: list[Source] = field(default_factory=list)
 
     id: str = rand_id()
