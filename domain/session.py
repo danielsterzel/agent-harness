@@ -17,6 +17,7 @@ class Session:
 
     token_usage: TokenUsage = field(default_factory=TokenUsage)
     tool_usages: list[ToolUsageReport] = field(default_factory=list)
+    subagent_sessions: dict[str, Session] = field(default_factory=dict)
 
     context: Context = field(default_factory=lambda: Context())
 

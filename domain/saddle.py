@@ -8,7 +8,7 @@ from domain.tool import ToolCall, ToolUsageReport, ToolCallResult
 from domain.providers import ProviderResponse
 from domain.message import Message, ModelResponse
 from domain.tokens import TokenUsage
-from log import write_log
+from log import log_trajectory, write_log
 from datetime import datetime, UTC
 from time import perf_counter
 from fastmcp import Client
@@ -142,7 +142,7 @@ class Saddle:
                 system_prompt=context_summary_prompt,
             )
 
-    async def run_subagent(self, task: str) -> str:
+    async def run_subagent(self, task: str, call_id: str) -> str:
         subagent = Agent(
             AgentIdentity(
                 name="subagent",
@@ -159,6 +159,7 @@ class Saddle:
             tools=[t for t in self.tools if t not in _LOCAL_TOOLS],
             mcp_client=self.mcp_client,
         )
+        self.session.subagent_sessions[call_id] = saddle.session
         try:
             return await saddle.execute_task(task)
         finally:
@@ -176,7 +177,7 @@ class Saddle:
             elif call.name == "update_plan":
                 output = await self.update_plan(**call.args)
             else:
-                output = await self.run_subagent(**call.args)
+                output = await self.run_subagent(**call.args, call_id=call.call_id)
                 if not output:
                     error = "Subagent finished without an answer"
         except Exception as e:
@@ -346,47 +347,49 @@ class Saddle:
 
         status = "completed"
         start = perf_counter()
-        for _ in range(self.agent.max_iterations):
-            if self._needs_compression:
-                await self._compress_context()
+        try:
+            for _ in range(self.agent.max_iterations):
+                if self._needs_compression:
+                    await self._compress_context()
 
-            response: ProviderResponse = await self.agent.provider.invoke(
-                self.agent, self.session.context, tools=self.tools
-            )
-
-            self.session.context.history.model_responses.append(
-                ModelResponse(
-                    session_id=session_id,
-                    role="agent",
-                    content=response.text_output,
-                    response=response,
-                    sent_at=datetime.now(UTC),
-                )
-            )
-            if response.token_usage:
-                self.session.token_usage += response.token_usage
-                self.session.context.current_context_size = (
-                    response.token_usage.input_tokens
+                response: ProviderResponse = await self.agent.provider.invoke(
+                    self.agent, self.session.context, tools=self.tools
                 )
 
-            if not response.function_calls:
-                break
-            if self._token_limit_reached:
-                status = "token_limit_reached"
-                break
-            for call in response.function_calls:
-                result: ToolCallResult = await self.call_tool(call)
-                self.session.context.tool_call_history.append(result)
-                await write_log(
-                    session_id=session_id,
-                    content=ToolUsageReport(
+                self.session.context.history.model_responses.append(
+                    ModelResponse(
+                        session_id=session_id,
+                        role="agent",
+                        content=response.text_output,
+                        response=response,
+                        sent_at=datetime.now(UTC),
+                    )
+                )
+                if response.token_usage:
+                    self.session.token_usage += response.token_usage
+                    self.session.context.current_context_size = (
+                        response.token_usage.input_tokens
+                    )
+
+                if not response.function_calls:
+                    break
+                if self._token_limit_reached:
+                    status = "token_limit_reached"
+                    break
+                for call in response.function_calls:
+                    result: ToolCallResult = await self.call_tool(call)
+                    self.session.context.tool_call_history.append(result)
+                    usage = ToolUsageReport(
                         agent=self.agent.identity, call_result=result
-                    ),
-                )
+                    )
+                    self.session.tool_usages.append(usage)
+                    await write_log(session_id=session_id, content=usage)
+            self.session.session_status = status
+        finally:
+            if self.agent.identity.parent_agent_id is None:
+                log_trajectory(self.session)
 
         latency = perf_counter() - start
-
-        self.session.session_status = status
 
         self.session.updated_at = datetime.now(UTC)
         await write_log(
