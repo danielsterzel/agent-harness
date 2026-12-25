@@ -5,4 +5,4 @@ format:
 install:
 	uv sync
 run:
-	python harness.py
+	uv run python harness.py
