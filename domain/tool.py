@@ -25,6 +25,7 @@ class ToolCall:
     call_id: str
     name: str
     args: dict[str, Any]
+    signature: str | None = None  # Gemini thought_signature, base64
 
 
 @dataclass(kw_only=True)

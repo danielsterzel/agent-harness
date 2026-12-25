@@ -3,17 +3,26 @@ from typing import TYPE_CHECKING, Protocol
 from domain.context import Context
 from dataclasses import dataclass, field
 from openai import AsyncOpenAI
-from openai.types.responses import Response, ParsedResponse
+from openai.types.responses import (
+    Response,
+    ParsedResponse,
+    ResponseInputImageContentParam,
+    ResponseInputParam,
+)
+from openai.types.responses.response_input_param import FunctionCallOutput
 from pydantic import BaseModel
 from anthropic import AsyncAnthropic
+from anthropic.types import ImageBlockParam, MessageParam, ToolResultBlockParam
 from google import genai
 from google.genai import types
 from secrets import token_hex
 from domain.settings import settings
-from domain.tool import AgentTool
-from domain.context_management import format_context
+from domain.tool import AgentTool, ToolCallResult
 from domain.tokens import TokenUsage
 from domain.efforts import MODEL_EFFORTS
+from domain.history import History
+from domain.message import UserMessage, ModelResponse, Reasoning
+import base64
 import json
 
 if TYPE_CHECKING:
@@ -22,6 +31,10 @@ if TYPE_CHECKING:
 
 class Provider(Protocol):
     async def invoke(self, agent: Agent, context: Context, **kwargs): ...
+    def _format_tool_call_result(tool_call: ToolCall): ...
+    def _format_history_messages(history: History): ...
+    def _format_binary_file(): ...
+    def _format_context(self, context: Context): ...
 
 
 @dataclass
@@ -30,11 +43,81 @@ class OpenAIProvider:
         default_factory=lambda: AsyncOpenAI(api_key=settings.openai_api_key)
     )
 
+    def _format_image(self, image: dict[str, str]) -> ResponseInputImageContentParam:
+        return {
+            "type": "input_image",
+            "detail": "auto",
+            "image_url": f"data:{image['mime_type']};base64,{image['data']}",
+        }
+
+    def _format_tool_call_result(self, result: ToolCallResult) -> FunctionCallOutput:
+        text = result.output if result.success else result.error_msg
+        return {
+            "type": "function_call_output",
+            "call_id": result.tool_call.call_id,
+            "output": [
+                {"type": "input_text", "text": str(text or "(no output)")},
+                *[self._format_image(image) for image in result.images or []],
+            ],
+        }
+
+    def _format_history_messages(
+        self, history: History, tool_results: list[ToolCallResult]
+    ) -> ResponseInputParam:
+        results = {r.tool_call.call_id: r for r in tool_results}
+        messages = sorted(
+            [*history.user_messages, *history.model_responses], key=lambda m: m.sent_at
+        )
+        items: ResponseInputParam = []
+        for message in messages:
+            if message.role == "user":
+                items.append({"role": "user", "content": message.content})
+                continue
+            calls = message.response.function_calls
+            # results are gone after compression, a call without its result is invalid
+            if any(call.call_id not in results for call in calls):
+                continue
+            if not message.content and not calls:
+                continue
+            for r in message.response.reasoning_content:
+                if r.id and r.signature:
+                    items.append(
+                        {
+                            "type": "reasoning",
+                            "id": r.id,
+                            "summary": [{"type": "summary_text", "text": r.text}]
+                            if r.text
+                            else [],
+                            "encrypted_content": r.signature,
+                        }
+                    )
+            if message.content:
+                items.append({"role": "assistant", "content": message.content})
+            for call in calls:
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.call_id,
+                        "name": call.name,
+                        "arguments": json.dumps(call.args),
+                    }
+                )
+            for call in calls:
+                items.append(self._format_tool_call_result(results[call.call_id]))
+        return items
+
+    def _format_context(self, context: Context) -> ResponseInputParam:
+        items = self._format_history_messages(
+            context.history, context.tool_call_history
+        )
+        if context.previous_context_summary:
+            summary = f"This session continues an earlier one. Summary of the work so far:\n<previous_summary>\n{context.previous_context_summary}\n</previous_summary>"
+            items.insert(0, {"role": "user", "content": summary})
+        return items
+
     async def invoke(
         self, agent: Agent, context: Context, **kwargs
     ) -> ProviderResponse:
-
-        additional_input = kwargs.get("input", "")
 
         tools: list[AgentTool] = kwargs.get("tools", [])
         if tools:
@@ -55,7 +138,7 @@ class OpenAIProvider:
             "temperature": agent.config.temperature,
             "max_output_tokens": agent.config.max_output_tokens,
             "reasoning": {"effort": agent.config.reasoning_effort},
-            "input": additional_input + format_context(context),
+            "input": self._format_context(context),
             "tools": tools,
         }
 
@@ -82,7 +165,7 @@ class OpenAIProvider:
             status = ResponseStatus.REFUSED
 
         function_calls: list[ToolCall] = []
-        reasoning_content = ""
+        reasoning_content: list[Reasoning] = []
         for output_block in response.output:
             if output_block.type == "function_call":
                 function_calls.append(
@@ -93,7 +176,13 @@ class OpenAIProvider:
                     )
                 )
             if output_block.type == "reasoning":
-                reasoning_content += "\n".join(s.text for s in output_block.summary)
+                reasoning_content.append(
+                    Reasoning(
+                        text="\n".join(s.text for s in output_block.summary),
+                        signature=output_block.encrypted_content,
+                        id=output_block.id,
+                    )
+                )
             if output_block.type == "message":
                 for content in output_block.content:
                     if content.type == "refusal":
@@ -128,11 +217,87 @@ class GeminiProvider:
         default_factory=lambda: genai.Client(api_key=settings.gemini_api_key)
     )
 
+    def _format_image(self, image: dict[str, str]) -> types.FunctionResponsePart:
+        return types.FunctionResponsePart(
+            inline_data=types.FunctionResponseBlob(
+                mime_type=image["mime_type"], data=base64.b64decode(image["data"])
+            )
+        )
+
+    def _format_tool_call_result(self, result: ToolCallResult) -> types.Part:
+        text = result.output if result.success else result.error_msg
+        return types.Part(
+            function_response=types.FunctionResponse(
+                id=result.tool_call.call_id,
+                name=result.tool_call.name,
+                response={
+                    "output" if result.success else "error": str(text or "(no output)")
+                },
+                parts=[self._format_image(image) for image in result.images or []]
+                or None,
+            )
+        )
+
+    def _format_history_messages(
+        self, history: History, tool_results: list[ToolCallResult]
+    ) -> list[types.Content]:
+        results = {r.tool_call.call_id: r for r in tool_results}
+        messages = sorted(
+            [*history.user_messages, *history.model_responses], key=lambda m: m.sent_at
+        )
+        contents: list[types.Content] = []
+        for message in messages:
+            if message.role == "user":
+                contents.append(
+                    types.Content(role="user", parts=[types.Part(text=message.content)])
+                )
+                continue
+            calls = message.response.function_calls
+            # results are gone after compression, a call without its result is invalid
+            if any(call.call_id not in results for call in calls):
+                continue
+            parts: list[types.Part] = []
+            if message.content:
+                parts.append(types.Part(text=message.content))
+            for call in calls:
+                parts.append(
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=call.call_id, name=call.name, args=call.args
+                        ),
+                        thought_signature=base64.b64decode(call.signature)
+                        if call.signature
+                        else None,
+                    )
+                )
+            if parts:
+                contents.append(types.Content(role="model", parts=parts))
+            if calls:
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            self._format_tool_call_result(results[call.call_id])
+                            for call in calls
+                        ],
+                    )
+                )
+        return contents
+
+    def _format_context(self, context: Context) -> list[types.Content]:
+        contents = self._format_history_messages(
+            context.history, context.tool_call_history
+        )
+        if context.previous_context_summary:
+            summary = f"This session continues an earlier one. Summary of the work so far:\n<previous_summary>\n{context.previous_context_summary}\n</previous_summary>"
+            contents.insert(
+                0, types.Content(role="user", parts=[types.Part(text=summary)])
+            )
+        return contents
+
     async def invoke(
         self, agent: Agent, context: Context, **kwargs
     ) -> ProviderResponse:
-
-        additional_input = kwargs.get("input", "")
 
         tools: list[AgentTool] = kwargs.get("tools", [])
         if tools:
@@ -167,7 +332,7 @@ class GeminiProvider:
 
         response = await self.client.aio.models.generate_content(
             model=agent.identity.model,
-            contents=additional_input + format_context(context),
+            contents=self._format_context(context),
             config=types.GenerateContentConfig(**config),
         )
 
@@ -176,7 +341,7 @@ class GeminiProvider:
 
         function_calls: list[ToolCall] = []
         text_output = ""
-        reasoning_content = ""
+        reasoning_content: list[Reasoning] = []
         for part in response.parts or []:
             if part.function_call and status == ResponseStatus.COMPLETED:
                 function_calls.append(
@@ -184,10 +349,13 @@ class GeminiProvider:
                         call_id=part.function_call.id or token_hex(8),
                         name=part.function_call.name,
                         args=part.function_call.args or {},
+                        signature=base64.b64encode(part.thought_signature).decode()
+                        if part.thought_signature
+                        else None,
                     )
                 )
             if part.text and part.thought:
-                reasoning_content += part.text
+                reasoning_content.append(Reasoning(text=part.text))
             elif part.text:
                 text_output += part.text
 
@@ -219,11 +387,88 @@ class ClaudeProvider:
         default_factory=lambda: AsyncAnthropic(api_key=settings.claude_api_key)
     )
 
+    def _format_image(self, image: dict[str, str]) -> ImageBlockParam:
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image["mime_type"],
+                "data": image["data"],
+            },
+        }
+
+    def _format_tool_call_result(self, result: ToolCallResult) -> ToolResultBlockParam:
+        text = result.output if result.success else result.error_msg
+        return {
+            "type": "tool_result",
+            "tool_use_id": result.tool_call.call_id,
+            "is_error": not result.success,
+            "content": [
+                {"type": "text", "text": str(text or "(no output)")},
+                *[self._format_image(image) for image in result.images or []],
+            ],
+        }
+
+    def _format_history_messages(
+        self, history: History, tool_results: list[ToolCallResult]
+    ) -> list[MessageParam]:
+        results = {r.tool_call.call_id: r for r in tool_results}
+        messages = sorted(
+            [*history.user_messages, *history.model_responses], key=lambda m: m.sent_at
+        )
+        formatted: list[MessageParam] = []
+        for message in messages:
+            if message.role == "user":
+                formatted.append({"role": "user", "content": message.content})
+                continue
+            calls = message.response.function_calls
+            # results are gone after compression, a call without its result is invalid
+            if any(call.call_id not in results for call in calls):
+                continue
+            if not message.content and not calls:
+                continue
+            blocks = [
+                {"type": "thinking", "thinking": r.text, "signature": r.signature}
+                for r in message.response.reasoning_content
+                if r.signature
+            ]
+            if message.content:
+                blocks.append({"type": "text", "text": message.content})
+            for call in calls:
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.call_id,
+                        "name": call.name,
+                        "input": call.args,
+                    }
+                )
+            formatted.append({"role": "assistant", "content": blocks})
+            # Claude needs the results of all calls in a single user message
+            if calls:
+                formatted.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            self._format_tool_call_result(results[call.call_id])
+                            for call in calls
+                        ],
+                    }
+                )
+        return formatted
+
+    def _format_context(self, context: Context) -> list[MessageParam]:
+        messages = self._format_history_messages(
+            context.history, context.tool_call_history
+        )
+        if context.previous_context_summary:
+            summary = f"This session continues an earlier one. Summary of the work so far:\n<previous_summary>\n{context.previous_context_summary}\n</previous_summary>"
+            messages.insert(0, {"role": "user", "content": summary})
+        return messages
+
     async def invoke(
         self, agent: Agent, context: Context, **kwargs
     ) -> ProviderResponse:
-
-        additional_input = kwargs.get("input", "")
 
         tools: list[AgentTool] = kwargs.get("tools", [])
         if tools:
@@ -240,9 +485,7 @@ class ClaudeProvider:
             "model": agent.identity.model,
             "system": agent.system_prompt,
             "max_tokens": agent.config.max_output_tokens or 16_000,
-            "messages": [
-                {"role": "user", "content": additional_input + format_context(context)}
-            ],
+            "messages": self._format_context(context),
             "tools": tools,
         }
         if agent.config.reasoning_effort:
@@ -261,14 +504,16 @@ class ClaudeProvider:
 
         function_calls: list[ToolCall] = []
         text_output = ""
-        reasoning_content = ""
+        reasoning_content: list[Reasoning] = []
         for block in response.content:
             if block.type == "tool_use" and status == ResponseStatus.COMPLETED:
                 function_calls.append(
                     ToolCall(call_id=block.id, name=block.name, args=block.input)
                 )
             if block.type == "thinking":
-                reasoning_content += block.thinking
+                reasoning_content.append(
+                    Reasoning(text=block.thinking, signature=block.signature)
+                )
             if block.type == "text":
                 text_output += block.text
 
@@ -318,4 +563,4 @@ class ProviderResponse:
 
     parsed_output: BaseModel | None = None
     function_calls: list[ToolCall] = field(default_factory=list)
-    reasoning_content: str | None = None
+    reasoning_content: list[Reasoning] = field(default_factory=list)

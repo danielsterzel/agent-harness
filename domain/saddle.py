@@ -6,7 +6,7 @@ from domain.tool import AgentTool
 from dataclasses import dataclass, field, asdict
 from domain.tool import ToolCall, ToolUsageReport, ToolCallResult
 from domain.providers import ProviderResponse
-from domain.message import Message
+from domain.message import Message, ModelResponse
 from domain.tokens import TokenUsage
 from log import write_log
 from datetime import datetime, UTC
@@ -66,6 +66,15 @@ class Saddle:
                 provider=self.agent.provider,
                 system_prompt=context_summary_prompt,
             )
+
+    async def run_subagent(self):
+        raise NotImplementedError()
+
+    async def create_plan(self):
+        raise NotImplementedError()
+
+    async def update_plan(self):
+        raise NotImplementedError()
 
     async def call_tool(self, call: ToolCall) -> ToolCallResult:
         tool = self.tools_by_name.get(call.name, None)
@@ -165,7 +174,12 @@ class Saddle:
             content=f"Session status BEFORE response: {self.session.session_status}",
         )
         self.session.context.history.user_messages.append(
-            Message(session_id=session_id, content=usr_input, sent_at=datetime.now(UTC))
+            Message(
+                session_id=session_id,
+                role="user",
+                content=usr_input,
+                sent_at=datetime.now(UTC),
+            )
         )
 
         status = "completed"
@@ -176,6 +190,16 @@ class Saddle:
 
             response: ProviderResponse = await self.agent.provider.invoke(
                 self.agent, self.session.context, tools=self.tools
+            )
+
+            self.session.context.history.model_responses.append(
+                ModelResponse(
+                    session_id=session_id,
+                    role="agent",
+                    content=response.text_output,
+                    response=response,
+                    sent_at=datetime.now(UTC),
+                )
             )
             if response.token_usage:
                 self.session.token_usage += response.token_usage
@@ -218,13 +242,6 @@ class Saddle:
             latency=latency,
         )
 
-        self.session.context.history.model_responses.append(
-            Message(
-                session_id=session_id,
-                content=response.text_output,
-                sent_at=datetime.now(UTC),
-            )
-        )
         await write_log(session_id=session_id, content=usage_report.dump_to_str)
 
         context_str = str(asdict(self.session.context))
